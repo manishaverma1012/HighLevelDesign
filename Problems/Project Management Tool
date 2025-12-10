@@ -1,0 +1,220 @@
+Project Management Tool
+
+Design a Project Management Tool Like Jira
+
+A. Functional Requirements
+● Create Projects, epics, user stories, task, sub tasks.
+● Issue(on stories) workflows (To-Do → In-Progress → QA → Done)
+● Assignments to users
+● Comments, Attachments
+● Sprint management (Scrum)
+● Kanban Board
+● Search Issue (by status, assignee, label, sprint, text)
+● Notifications (email, Slack, push)
+● Role based Access (Admin, Project Admin, Developer, Viewer)
+B. Advanced Features
+● Real-time updates(WebSocket)
+● Activity logs & audit trail
+● Integrations (GitHub, Slack)
+● Analytics dashboards
+
+
+B. Non- Functional Requirements
+● Scalability - Handle millions of issues and thousands of current users.
+● Performance - Issue fetch < 200 ms , Realtime board updates < 100 ms
+● Availability - Target 99.9 % availability → Multi-AZ deployment.
+● Consistency vs Availability - Strong consistency for issue updates. Eventual consistency
+for analytics, search index, notifications.
+● Resilience/ Fault tolerance
+● Security - RBAC, OAuth2/JWT, Audit Logging,Data encryption (at rest + transit)
+
+
+C. core - Entities
+● User
+● Project
+● Issue (Epic / Story / Task / Bug)
+● Sprint
+● Comment
+● Attachment
+● WorkflowState
+● ActivityLog
+D. High Level Architecture
+
+
+
+E. Detailed Component Breakdown
+graph TD
+%% Clients
+Client[Web / Mobile App] -->|HTTPS| Gateway[API Gateway / Load Balancer]
+%% Gateway & Security
+Gateway -->|Auth Check| Auth[Auth Service (OAuth2/JWT)]
+Gateway -->|Rate Limit| Redis_G[Redis (Rate Limits)]
+%% Synchronous Services (REST/gRPC)
+Gateway -->|/issues| IssueSvc[Issue Service]
+Gateway -->|/projects| ProjectSvc[Project Service]
+Gateway -->|/sprints| SprintSvc[Sprint Service]
+Gateway -->|/search| SearchSvc[Search Service]
+Gateway -->|/files| FileSvc[File Service]
+%% Data Storage (Primary - Strong Consistency)
+IssueSvc -->|Read/Write| DB_Issue[(PostgreSQL - Sharded)]
+ProjectSvc -->|Read/Write| DB_Project[(PostgreSQL)]
+SprintSvc -->|Read/Write| DB_Sprint[(PostgreSQL)]
+%% Caching Layer (Performance)
+IssueSvc -.->|Cache Hot Data| Redis_Data[Redis Cluster]
+%% Asynchronous Event Bus (Kafka)
+IssueSvc --"Event: issue_created"--> Kafka{Apache Kafka}
+ProjectSvc --"Event: project_updated"--> Kafka
+%% Async Consumers (Eventual Consistency)
+Kafka -->|Consume| SearchConsumer[Search Service Indexer]
+SearchConsumer -->|Write| ES[(ElasticSearch)]
+Kafka -->|Consume| NotifConsumer[Notification Service]
+NotifConsumer -->|Send| External[Email / Slack / Push]
+Kafka -->|Consume| AnalyticsConsumer[Analytics Service]
+AnalyticsConsumer -->|OLAP Write| ClickHouse[(ClickHouse / BigQuery)]
+%% File Handling
+FileSvc -->|Generate Signed URL| S3[(S3 / GCS Storage)]
+Client -.->|Direct Upload| S3
+
+
+
+1. Issue Service
+Handles:
+● Create / update issues
+● Status/workflow transitions
+● Assignments
+● Labels, story points
+● Validation rules
+Writes to:
+● DB
+● Kafka (“issue-updated", “issue-created”)
+Consumers:
+● Search Service updates index
+● Notification Service sends email/slack
+● Analytics consumes events
+2. Project Service
+● Manage projects, components
+● Roles & permissions
+3. Sprint Service
+● Manage sprints
+● Burn-down chart calculations
+● Links issues with workflow state
+4. Search Service (ElasticSearch)
+● Indexes issue data
+● Supports:
+○ full-text search
+○ filtering & sorting
+○ faceted search
+○ autocomplete
+5. Notification Service
+Subscribers:
+● Email
+● Push
+● Slack
+● Webhooks
+Runs asynchronously from Kafka → no performance impact.
+6. Analytics Service
+● Daily issue stats
+● Velocity, cycle time
+● SLA reports
+● Uses ClickHouse/BigQuery for fast OLAP
+7. File Service
+Handles attachment uploads:
+● Direct upload to S3/GCS
+● URL signed access
+● Virus scanning (optional)
+✅ 6. Scaling the System
+API Gateway
+● Horizontal auto-scale
+● Rate limiting & throttling
+Microservices
+● Stateless → scale out via Kubernetes
+● Each service has separate DB schema
+Database
+● PostgreSQL main data
+● Sharding by project_id for large-scale
+● Read replicas for heavy load
+● Redis caching:
+○ Issue details
+○ Project config
+○ Sprint boards
+Search
+● ElasticSearch horizontally scalable
+● Partition index by project or org
+Kafka
+● Ensures:
+○ Retry & recovery
+○ Ordering per issue
+○ High throughput event processing
+File storage
+● CDN-enabled for fast global access
+F. Scalability & Performance
+1. Handling "Strong Consistency" (Issue Creation/Update)
+● Goal: When a user creates an issue, they must see it immediately.
+● Flow:
+1. Request: User sends POST /issues to the API Gateway.
+2. Service: Gateway forwards to Issue Service.
+3. Transaction: Issue Service writes to PostgreSQL (Primary Node).
+4. Confirmation: Service returns 201 Created to the user only after the DB
+commit is successful.
+5. Result: User refreshes the page, and the GET /issues/{id} call hits the DB
+(or Read Replica) and sees the data instantly.
+2. Handling "Eventual Consistency" (Search & Notifications)
+● Goal: Don't slow down the "Save" button while waiting for search indexes or emails.
+● Flow:
+1. Event: Immediately after the DB commit in Scenario 1, the Issue Service
+publishes an event issue-created to Kafka.
+2. Decoupling: The Issue Service finishes its job here. It does not wait for Search
+or Email.
+3. Search Update: The Search Service listens to the Kafka topic. It picks up the
+new issue and updates the ElasticSearch index (Latency: ~1-2 seconds).
+4. Notification: The Notification Service picks up the same event and triggers an
+email via SES/SendGrid.
+3. Handling High Performance (Read < 200ms)
+● Strategy: Caching & Read Replicas.
+
+● Flow:
+1. Cache First: When requesting GET /issues/123, the Issue Service first
+checks Redis. If found -> Return (5ms).
+2. DB Fallback: If not in Redis, read from PostgreSQL Read Replica.
+3. Populate: Save the result to Redis for the next user.
+4. Handling Scalability & Availability
+● Stateless Services: All services (Issue, Project, etc.) run in Kubernetes containers. If
+CPU load spikes > 70%, the autoscaler adds more pods.
+● Multi-AZ:
+○ PostgreSQL: Runs with a Standby replica in a different Availability Zone (AZ). If
+the main data center fails, AWS RDS automatically promotes the standby.
+○ Kafka: Brokers are spread across 3 AZs to ensure no data loss.
+5. Handling Large File Uploads
+● Problem: Uploading a 50MB file through the API Gateway will crash your backend.
+● Solution (Presigned URLs):
+1. User asks File Service: "I want to upload screenshot.png."
+2. File Service generates a secure S3 Presigned URL and gives it to the Client.
+3. Client uploads directly to S3 using that URL.
+4. The backend is never blocked by heavy file traffic.
+Database Schema Separation
+To maintain strict microservices isolation, ensure your database structure looks like this:
+● Project DB: projects, roles, permissions
+● Issue DB: issues, comments, labels, history (Sharded by project_id for
+massive scale)
+● Sprint DB: sprints, velocity_stats
+● Analytics DB: daily_snapshot_events (Columnar storage like ClickHouse is best
+here)
+
+
+
+G. Trade Offs & Alternatives
+1. SQL vs NoSQL
+Option Why choose it
+SQL (Postgres) Strong consistency for issue updates, relational structure,
+ACID
+NoSQL (MongoDB) Flexible schema, fast document reads
+Jira-like tools need consistency → SQL preferred.
+2. Search via DB vs ElasticSearch
+● DB text search is slow & not scalable
+● ES gives ranking, partial search, filtering → ideal for issue search
+3. Notifications synchronous or async
+● Use Kafka async
+● Prevents slowing down issue update calls
+4. Real-time board updates
+● WebSocket or WebSocket via Gateway
+● Optionally Redis Pub/Sub for fan-out
